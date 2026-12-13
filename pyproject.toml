@@ -1,0 +1,17 @@
+[project]
+name = "gongwentong"
+version = "0.2.0"
+description = "深圳大学公文通极简单文件无状态日报"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "python-dotenv>=1.2.4",
+    "selectolax>=1.0.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]

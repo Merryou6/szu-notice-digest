@@ -1,0 +1,24 @@
+# 凭证：这里存的是你本人的深大登录会话，永远不要提交
+.env
+.env.*
+!.env.example
+cookies*.txt
+*.cookies
+
+# 本地状态：sqlite / 正文缓存 / 抓取快照 / outbox
+.state/
+state.sqlite3
+bodies/
+debug/
+outbox/
+
+# 改动前的源码快照（仅本地留档）
+.pre-edit-backup/
+
+# 工具与缓存
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.playwright-mcp/
+.idea/
