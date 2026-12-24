@@ -76,7 +76,7 @@ class Cfg:
     send_to_llm: bool = False
     user_profile: str = ""
     quiet_if_empty: bool = False
-    max_selected: int = 5
+    max_selected: int = 15
     max_body_chars: int = 1200
     smtp_host: str = ""
     smtp_port: int = 465
@@ -105,7 +105,7 @@ class Cfg:
             send_to_llm=truthy("GWT_SEND_BODY_TO_LLM"),
             user_profile=g("GWT_USER_PROFILE"),
             quiet_if_empty=truthy("GWT_QUIET_IF_EMPTY"),
-            max_selected=int(float(g("GWT_MAX_SELECTED", "5"))),
+            max_selected=int(float(g("GWT_MAX_SELECTED", "15"))),
             max_body_chars=int(float(g("GWT_LLM_MAX_BODY_CHARS", "1200"))),
             smtp_host=g("GWT_SMTP_HOST"),
             smtp_port=int(float(g("GWT_SMTP_PORT", "465"))),
@@ -346,7 +346,7 @@ def run_daily(cfg: Cfg, day: str, *, deliver: bool = True) -> tuple[str, str]:
         if items and cfg.llm_ok:
             prof = f"读者画像（优先照顾，无关尽量不选）：\n{cfg.user_profile}\n\n" if cfg.user_profile else ""
             triage_p = (f"你是高校公文助理。以下是 {day} 全部公文标题。\n{prof}"
-                        f"1) 挑出≤{cfg.max_selected}条最值得读正文的 url（宁缺勿滥，url逐字照抄）；\n"
+                        f"1) 挑出真正与读者画像强相关、值得读正文的 url（宁缺勿滥，平时通常 0~5 条，重要通知扎堆时可多挑，最多不超过 {cfg.max_selected} 条，url逐字照抄）；\n"
                         f"2) 写≤300字全局概览 general_summary。只输出 JSON：{{\"selected_urls\":[],\"general_summary\":\"\"}}\n"
                         + json.dumps(items, ensure_ascii=False))
             try:
