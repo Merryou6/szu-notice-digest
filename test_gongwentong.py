@@ -96,3 +96,92 @@ def test_keepalive_alert_once(tmp_path, monkeypatch):
     cfg2 = g.Cfg(cookie="ASPSESSIONIDA=new", state_dir=tmp_path)
     g.run_keepalive(cfg2, alert_once=True)
     assert len(calls) == 2 and len(alerts) == 2
+
+
+def test_keepalive_cas_auto_refresh_no_alert(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("GWT_COOKIE=ASPSESSIONIDOLD=111\nGWT_CAS_COOKIE=CASTGC=tgc-ok\n", encoding="utf-8")
+    alerts = []
+
+    def fake_get(client, url, host, **kw):
+        if "ASPSESSIONIDNEW=222" in (client.headers.get("Cookie") or ""):
+            return 200, "text/html", b"<html>ok</html>", url
+        raise g.SessionExpired("302 -> caslogin")
+
+    class FakeCasClient:
+        def __init__(self, cookies=None, headers=None, timeout=None, follow_redirects=False):
+            self.cookies = cookies or httpx.Cookies()
+            self.step = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            self.step += 1
+            req = httpx.Request("GET", url)
+            if self.step == 1:
+                return httpx.Response(302, request=req, headers={"location": "/manage/caslogin.asp?rurl=%2Fboard%2F"})
+            if self.step == 2:
+                return httpx.Response(302, request=req, headers={"location": "https://authserver.szu.edu.cn/authserver/login?service=x"})
+            if self.step == 3:
+                assert any(c.name == "CASTGC" and c.value == "tgc-ok" for c in self.cookies.jar)
+                return httpx.Response(302, request=req, headers={"location": "https://www1.szu.edu.cn/board/infolist.asp"})
+            self.cookies.set("ASPSESSIONIDNEW", "222", domain="www1.szu.edu.cn", path="/")
+            return httpx.Response(200, request=req, content='<a href="view.asp?id=590001">t</a>'.encode("gb18030"))
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(g, "_get", fake_get)
+    monkeypatch.setattr(httpx, "Client", lambda *a, **k: FakeCasClient(*a, **k) if "cookies" in k else orig_client(*a, **k))
+    monkeypatch.setattr(g, "send_mail", lambda *a, **k: alerts.append(a) or "smtp")
+
+    cfg = g.Cfg(
+        cookie="ASPSESSIONIDOLD=111",
+        cas_cookie="CASTGC=tgc-ok; MULTIFACTOR_BROWSER_FINGERPRINT=fp",
+        state_dir=tmp_path,
+        env_file=env_file,
+    )
+    g.run_keepalive(cfg, alert_once=True)
+    assert alerts == []
+    assert cfg.cookie == "ASPSESSIONIDNEW=222"
+    assert "GWT_COOKIE=ASPSESSIONIDNEW=222" in env_file.read_text(encoding="utf-8")
+    assert not (tmp_path / "locks" / "keepalive-dead.lock").exists()
+
+
+def test_keepalive_cas_reauth_alerts_once_then_recovers_on_new_cas(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("GWT_COOKIE=ASPSESSIONIDOLD=111\nGWT_CAS_COOKIE=CASTGC=tgc-dead\n", encoding="utf-8")
+    alerts = []
+
+    def fake_get(client, url, host, **kw):
+        raise g.SessionExpired("302 -> caslogin")
+
+    def fake_refresh(cfg):
+        if "tgc-fresh" in cfg.cas_cookie:
+            cfg.cookie = "ASPSESSIONIDNEW=333"
+            return True, "ok"
+        return False, "统一身份认证要求重新验证（reAuth/多因子）"
+
+    monkeypatch.setattr(g, "_get", fake_get)
+    monkeypatch.setattr(g, "_refresh_cookie_from_cas", fake_refresh)
+    monkeypatch.setattr(g, "send_mail", lambda cfg, title, body: alerts.append((title, body)) or "smtp")
+
+    cfg = g.Cfg(cookie="ASPSESSIONIDOLD=111", cas_cookie="CASTGC=tgc-dead", state_dir=tmp_path, env_file=env_file)
+    # 1) CAS requires reAuth -> sends 1 alert, creates dead lock
+    g.run_keepalive(cfg, alert_once=True)
+    assert len(alerts) == 1
+    assert "reAuth" in alerts[0][1]
+    assert (tmp_path / "locks" / "keepalive-dead.lock").exists()
+
+    # 2) Same stale CAS cookie -> no duplicate alert
+    g.run_keepalive(cfg, alert_once=True)
+    assert len(alerts) == 1
+
+    # 3) User double-clicks sync script -> new GWT_CAS_COOKIE -> recovers & clears lock
+    cfg2 = g.Cfg(cookie="ASPSESSIONIDOLD=111", cas_cookie="CASTGC=tgc-fresh", state_dir=tmp_path, env_file=env_file)
+    g.run_keepalive(cfg2, alert_once=True)
+    assert len(alerts) == 1
+    assert cfg2.cookie == "ASPSESSIONIDNEW=333"
+    assert not (tmp_path / "locks" / "keepalive-dead.lock").exists()

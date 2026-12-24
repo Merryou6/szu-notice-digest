@@ -85,10 +85,13 @@ class Cfg:
     smtp_from: str = ""
     smtp_to: str = ""
     min_interval: float = 1.5
+    cas_cookie: str = ""
+    env_file: Path = Path(__file__).with_name(".env")
 
     @classmethod
     def from_env(cls) -> Cfg:
-        load_dotenv(override=False)
+        env_path = Path(os.getenv("GWT_ENV_FILE") or str(Path(__file__).with_name(".env"))).expanduser()
+        load_dotenv(env_path if env_path.exists() else None, override=False)
         g = lambda k, d="": os.getenv(k, d).strip()
         truthy = lambda k: g(k).lower() in {"1", "true", "yes", "on"}
         return cls(
@@ -111,6 +114,8 @@ class Cfg:
             smtp_from=g("GWT_SMTP_FROM"),
             smtp_to=g("GWT_SMTP_TO"),
             min_interval=float(g("GWT_MIN_INTERVAL", "1.5")),
+            cas_cookie=g("GWT_CAS_COOKIE"),
+            env_file=env_path,
         )
 
     @property
@@ -431,9 +436,106 @@ def run_daily(cfg: Cfg, day: str, *, deliver: bool = True) -> tuple[str, str]:
     return title, md
 
 
+def _save_cookie_to_env(env_file: Path, new_cookie: str) -> None:
+    if "\n" in new_cookie or "\r" in new_cookie:
+        raise ValueError("Cookie 含非法换行符")
+    text = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+    new_text, n = re.subn(r"^GWT_COOKIE=.*$", lambda _: f"GWT_COOKIE={new_cookie}", text, count=1, flags=re.M)
+    if n == 0:
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        new_text = f"{text}{sep}GWT_COOKIE={new_cookie}\n"
+    tmp = env_file.with_name(env_file.name + ".tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, env_file)
+
+
+def _parse_cas_cookie_jar(raw: str) -> httpx.Cookies:
+    jar = httpx.Cookies()
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name, value = name.strip(), value.strip()
+        if not name or not value:
+            continue
+        path = "/authserver" if name.upper() == "CASTGC" else "/"
+        jar.set(name, value, domain="authserver.szu.edu.cn", path=path)
+    return jar
+
+
+def _refresh_cookie_from_cas(cfg: Cfg) -> tuple[bool, str]:
+    if not cfg.cas_cookie:
+        return False, "未配置 GWT_CAS_COOKIE"
+    if "castgc=" not in cfg.cas_cookie.lower():
+        return False, "GWT_CAS_COOKIE 中缺少 CASTGC"
+    jar = _parse_cas_cookie_jar(cfg.cas_cookie)
+    base_host = urlparse(cfg.listing_url).netloc.lower()
+    allowed_hosts = {base_host, "authserver.szu.edu.cn"}
+    try:
+        with httpx.Client(cookies=jar, headers={"User-Agent": UA}, timeout=25, follow_redirects=False) as c:
+            cur = cfg.listing_url
+            final_html = ""
+            final_url = cur
+            for _ in range(12):
+                resp = c.get(cur)
+                if 300 <= resp.status_code < 400 and (loc := resp.headers.get("location")):
+                    nxt = urljoin(str(resp.url), loc)
+                    nxt_host = urlparse(nxt).netloc.lower()
+                    if nxt_host not in allowed_hosts:
+                        return False, f"CAS 跳转到非预期域名：{nxt_host}"
+                    cur = nxt
+                    continue
+                final_url = str(resp.url)
+                final_html = resp.content.decode("gb18030", errors="replace")
+                break
+            else:
+                return False, "CAS 重定向次数过多"
+
+            low_url = final_url.lower()
+            head = final_html[:8000]
+            if "reauthloginview" in low_url or "reauthcheck" in low_url:
+                return False, "统一身份认证要求重新验证（reAuth/多因子）"
+            if "authserver" in low_url or _LOGIN_TITLE.search(head) or _PASSWORD_INPUT.search(head):
+                return False, "GWT_CAS_COOKIE 已失效或需要重新登录"
+            if base_host not in low_url or "view.asp?id=" not in final_html:
+                return False, f"CAS 跳转后未进入公文通列表页（{final_url}）"
+
+            asp = [
+                f"{ck.name}={ck.value}"
+                for ck in c.cookies.jar
+                if "szu.edu.cn" in (ck.domain or "").lower()
+                and ck.name.upper().startswith("ASPSESSIONID")
+                and ck.value
+            ]
+            names = [
+                ck.name
+                for ck in c.cookies.jar
+                if "szu.edu.cn" in (ck.domain or "").lower()
+                and ck.name.upper().startswith("ASPSESSIONID")
+                and ck.value
+            ]
+    except Exception as exc:
+        return False, f"CAS 换票请求失败：{exc}"
+
+    if not asp:
+        return False, "CAS 跳转成功但未获得 ASPSESSIONID Cookie"
+    new_cookie = "; ".join(asp)
+    try:
+        with httpx.Client(headers={"User-Agent": UA, "Cookie": new_cookie}, timeout=25, follow_redirects=False) as c:
+            _get(c, cfg.listing_url, base_host)
+    except Exception as exc:
+        return False, f"新换取的 ASPSESSIONID 校验未通过：{exc}"
+    _save_cookie_to_env(cfg.env_file, new_cookie)
+    cfg.cookie = new_cookie
+    return True, f"已通过 GWT_CAS_COOKIE 自动续期（{', '.join(names)}）"
+
+
 def run_keepalive(cfg: Cfg, *, alert_once: bool = False) -> int:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     marker = cfg.state_dir / "locks" / "keepalive-dead.lock"
-    fp = hashlib.sha256(cfg.cookie.encode("utf-8")).hexdigest()[:16]
+    fp = hashlib.sha256(f"{cfg.cookie}|{cfg.cas_cookie}".encode("utf-8")).hexdigest()[:16]
     if alert_once and marker.exists() and marker.read_text(encoding="utf-8").strip() == fp:
         return 0
     host = urlparse(cfg.listing_url).netloc.lower()
@@ -442,13 +544,22 @@ def run_keepalive(cfg: Cfg, *, alert_once: bool = False) -> int:
             _get(c, cfg.listing_url, host)
         if marker.exists():
             marker.unlink()
-        print("keepalive OK")
+        print(f"[{ts}] keepalive OK")
     except SessionExpired as exc:
+        cas_note = ""
+        if cfg.cas_cookie:
+            ok, msg = _refresh_cookie_from_cas(cfg)
+            if ok:
+                marker.unlink(missing_ok=True)
+                print(f"[{ts}] keepalive OK ({msg})")
+                return 0
+            cas_note = f"\n\n已尝试用 GWT_CAS_COOKIE 自动换票，未成功：{msg}"
         if alert_once:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(fp + "\n", encoding="utf-8")
-            send_mail(cfg, "⚠️ 公文通保温已暂停：会话失效", f"{exc}\n\n请更新 .env 里的 GWT_COOKIE，更新后自动恢复。")
-        print(f"keepalive expired: {exc}")
+            tip = "请双击「同步深大登录态.command」并粘贴浏览器中新的 CASTGC，同步后自动恢复。"
+            send_mail(cfg, "⚠️ 公文通保温已暂停：会话失效", f"{exc}{cas_note}\n\n{tip}")
+        print(f"[{ts}] keepalive expired: {exc}" + (f" | cas: {cas_note.strip()}" if cas_note else ""))
     return 0
 
 
@@ -461,7 +572,8 @@ def main(argv: list[str] | None = None) -> int:
     ns = p.parse_args(argv)
     cfg = Cfg.from_env()
     if ns.cmd == "check":
-        print(f"cookie={'OK' if 'aspsessionid' in cfg.cookie.lower() else 'MISSING/WARN'} llm={cfg.llm_ok} smtp={cfg.smtp_to or 'stdout'}")
+        has_cas = "castgc=" in cfg.cas_cookie.lower()
+        print(f"cookie={'OK' if 'aspsessionid' in cfg.cookie.lower() else 'MISSING/WARN'} cas={'OK' if has_cas else 'OFF'} llm={cfg.llm_ok} smtp={cfg.smtp_to or 'stdout'}")
         if ns.test_delivery:
             print("sent ->", send_mail(cfg, "公文通 · 投递自检", "这是一条自检邮件。"))
         return 0
@@ -469,7 +581,16 @@ def main(argv: list[str] | None = None) -> int:
         return run_keepalive(cfg, alert_once=ns.alert_once)
     day = ns.date or (datetime.now().date() - timedelta(days=1)).isoformat()
     try:
-        title, md = run_daily(cfg, day, deliver=not ns.no_deliver)
+        try:
+            title, md = run_daily(cfg, day, deliver=not ns.no_deliver)
+        except SessionExpired as exc:
+            if not cfg.cas_cookie:
+                raise
+            ok, msg = _refresh_cookie_from_cas(cfg)
+            if not ok:
+                raise SessionExpired(f"{exc}\n\n已尝试用 GWT_CAS_COOKIE 自动换票，未成功：{msg}\n\n请双击「同步深大登录态.command」并粘贴浏览器中新的 CASTGC。") from exc
+            (cfg.state_dir / "locks" / "keepalive-dead.lock").unlink(missing_ok=True)
+            title, md = run_daily(cfg, day, deliver=not ns.no_deliver)
         print(f"[{day}] {title}")
         if ns.no_deliver:
             print(md)
